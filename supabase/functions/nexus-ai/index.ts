@@ -24,6 +24,7 @@
 // usuário.
 
 import { createClient } from 'jsr:@supabase/supabase-js@2'
+import { verificarAcessoConta } from '../_shared/acessoConta.ts'
 
 // O Capacitor empacotado serve o frontend a partir de https://localhost.
 // Origin não autentica o cliente: JWT e autorização devem continuar obrigatórios.
@@ -180,20 +181,21 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const geminiApiKey = Deno.env.get('GEMINI_API_KEY')
-    if (!geminiApiKey) {
-      return respostaErro('Nexus AI ainda não está configurado (chave ausente no servidor).', 500, req)
-    }
-
     const authHeader = req.headers.get('Authorization')
-    if (!authHeader) return respostaErro('Não autenticado.', 401, req)
+    if (!authHeader || !/^Bearer \S+$/i.test(authHeader)) return respostaErro('Não autenticado.', 401, req)
 
     const supabase = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_ANON_KEY')!, {
       global: { headers: { Authorization: authHeader } },
     })
 
-    const { data: { user }, error: erroUsuario } = await supabase.auth.getUser()
-    if (erroUsuario || !user) return respostaErro('Sessão inválida.', 401, req)
+    const acesso = await verificarAcessoConta(supabase)
+    if ('status' in acesso) return respostaErro(acesso.mensagem, acesso.status, req)
+    const { userId } = acesso
+
+    const geminiApiKey = Deno.env.get('GEMINI_API_KEY')
+    if (!geminiApiKey) {
+      return respostaErro('Nexus AI ainda não está configurado (chave ausente no servidor).', 500, req)
+    }
 
     const corpoDesconhecido: unknown = await req.json()
     if (!corpoDesconhecido || typeof corpoDesconhecido !== 'object' || Array.isArray(corpoDesconhecido)) {
@@ -221,7 +223,7 @@ Deno.serve(async (req) => {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     })
     const { data: permitido, error: erroLimite } = await rateLimitClient.rpc('consume_edge_function_rate_limit', {
-      p_user_id: user.id,
+      p_user_id: userId,
       p_function_name: 'nexus-ai',
     })
     if (erroLimite) {
@@ -236,7 +238,7 @@ Deno.serve(async (req) => {
     const { data: historico } = await supabase
       .from('nexus_ai_mensagens')
       .select('papel, conteudo')
-      .eq('user_id', user.id)
+      .eq('user_id', userId)
       .eq('sessao_id', sessaoId)
       .order('created_at', { ascending: false })
       .limit(MAX_MENSAGENS_HISTORICO)
@@ -258,7 +260,7 @@ Deno.serve(async (req) => {
       const { data: estadoGf } = await supabase
         .from('gestao_financeira_estado')
         .select('dados_jsonb')
-        .eq('user_id', user.id)
+        .eq('user_id', userId)
         .maybeSingle()
       contextoFinanceiro = montarContextoFinanceiro((estadoGf?.dados_jsonb as Record<string, unknown>) ?? null)
     }
@@ -306,8 +308,8 @@ Deno.serve(async (req) => {
     // Salva pergunta e resposta no histórico — melhor esforço, não bloqueia
     // a resposta pro usuário se a escrita falhar por algum motivo.
     await supabase.from('nexus_ai_mensagens').insert([
-      { user_id: user.id, sessao_id: sessaoId, escopo, papel: 'user', conteudo: mensagem, modulo_contexto: moduloContexto ?? null },
-      { user_id: user.id, sessao_id: sessaoId, escopo, papel: 'model', conteudo: textoResposta, modulo_contexto: moduloContexto ?? null },
+      { user_id: userId, sessao_id: sessaoId, escopo, papel: 'user', conteudo: mensagem, modulo_contexto: moduloContexto ?? null },
+      { user_id: userId, sessao_id: sessaoId, escopo, papel: 'model', conteudo: textoResposta, modulo_contexto: moduloContexto ?? null },
     ])
 
     return respostaOk({ resposta: textoResposta }, req)

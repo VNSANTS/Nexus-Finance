@@ -20,6 +20,7 @@
 // é admin — sempre confirma direto no banco.
 
 import { createClient } from 'jsr:@supabase/supabase-js@2'
+import { perfilEhAdminAtivo } from './authorization.js'
 
 // O Capacitor empacotado serve o frontend a partir de https://localhost.
 // Origin não autentica o cliente: JWT e autorização devem continuar obrigatórios.
@@ -145,12 +146,12 @@ Deno.serve(async (req) => {
 
     const { data: perfil, error: erroPerfil } = await supabaseAdmin
       .from('profiles')
-      .select('role')
+      .select('role, status')
       .eq('id', user.id)
       .single()
 
-    if (erroPerfil || perfil?.role !== 'admin') {
-      return respostaErro('Apenas administradores podem executar essa ação.', 403, req)
+    if (erroPerfil || !perfilEhAdminAtivo(perfil)) {
+      return respostaErro('Apenas administradores ativos podem executar essa ação.', 403, req)
     }
 
     switch (acao.tipo) {

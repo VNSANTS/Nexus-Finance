@@ -18,6 +18,8 @@
 // telas simplesmente voltam a mostrar "sem dado" até o mês seguinte (erro
 // tratado, nunca trava o app).
 
+import { verificarAcessoConta } from '../_shared/acessoConta.ts'
+
 // O Capacitor empacotado serve o frontend a partir de https://localhost.
 // Origin não autentica o cliente: JWT e autorização devem continuar obrigatórios.
 const ORIGENS_PERMITIDAS = new Set([
@@ -59,14 +61,14 @@ Deno.serve(async (req) => {
 
   try {
     const authHeader = req.headers.get('Authorization')
-    if (!authHeader) return respostaErro('Não autenticado.', 401, req)
+    if (!authHeader || !/^Bearer \S+$/i.test(authHeader)) return respostaErro('Não autenticado.', 401, req)
 
     const { createClient } = await import('jsr:@supabase/supabase-js@2')
     const supabase = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_ANON_KEY')!, {
       global: { headers: { Authorization: authHeader } },
     })
-    const { data: { user }, error: erroUsuario } = await supabase.auth.getUser()
-    if (erroUsuario || !user) return respostaErro('Sessão inválida.', 401, req)
+    const acesso = await verificarAcessoConta(supabase)
+    if ('status' in acesso) return respostaErro(acesso.mensagem, acesso.status, req)
 
     const geminiApiKey = Deno.env.get('GEMINI_API_KEY')
     if (!geminiApiKey) return respostaErro('IA de mercado ainda não está configurada.', 500, req)
@@ -92,7 +94,7 @@ Deno.serve(async (req) => {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     })
     const { data: permitido, error: erroLimite } = await rateLimitClient.rpc('consume_edge_function_rate_limit', {
-      p_user_id: user.id,
+      p_user_id: acesso.userId,
       p_function_name: 'mercado-ia',
     })
     if (erroLimite) {

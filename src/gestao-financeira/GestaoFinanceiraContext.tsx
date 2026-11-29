@@ -1,4 +1,4 @@
-import { createContext, createElement, useCallback, useContext, useEffect, useReducer, useRef } from 'react'
+import { createContext, createElement, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { Cartao, Categoria, Conta, Divida, GestaoFinanceiraState, Investimento, Membro, Meta, OrcamentoCategoria, PreferenciasNotificacoes, PreferenciasPrivacidade, PreferenciasSeguranca, RegistroHistoricoPatrimonio, Transacao } from './types'
 import { CATEGORIAS_PADRAO } from './categoriasPadrao'
@@ -6,6 +6,7 @@ import { novoMembroPrincipal, permissoesAtivas } from './permissoes'
 import { PREFERENCIAS_SEGURANCA_PADRAO } from './seguranca'
 import type { PermissoesMembro } from './types'
 import { buscarGfDoServidor, enviarGfParaServidor } from './backend/gfSync'
+import { marcarAlteracoes, registrarExclusoes, restaurarTransacoes, semPendencias, sincronizarCopia, type CopiaFinanceira, type PendenciasFinanceiras } from './backend/reconciliacao'
 import { useAuth } from '@/auth/AuthContext'
 import { useLembretesFinanceiros } from './useLembretesFinanceiros'
 
@@ -65,47 +66,25 @@ function estadoInicial(): GestaoFinanceiraState {
   }
 }
 
-function carregarEstado(identity: string): GestaoFinanceiraState {
-  const key = `${STORAGE_KEY}:${encodeURIComponent(identity)}`
-  if (typeof window === 'undefined') return estadoInicial()
+function carregarCopia(identity: string): CopiaFinanceira {
+  const inicial = estadoInicial()
   try {
-    const raw = window.localStorage.getItem(key)
-    if (!raw) return { ...estadoInicial(), primeiroAcessoFeito: identity.startsWith('guest:') }
-    const salvo = JSON.parse(raw) as Partial<GestaoFinanceiraState>
-    if (salvo.versao !== STORAGE_VERSION) return estadoInicial()
-    return { ...estadoInicial(), ...salvo }
-  } catch {
-    return estadoInicial()
-  }
-}
-
-function existeEstadoLocal(identity: string): boolean {
-  try { return window.localStorage.getItem(`${STORAGE_KEY}:${encodeURIComponent(identity)}`) !== null }
-  catch { return false }
-}
-
-function mesclarEstadosFinanceiros(local: GestaoFinanceiraState, remoto: GestaoFinanceiraState): GestaoFinanceiraState {
-  const chavesLista = ['membros', 'contas', 'cartoes', 'categorias', 'transacoes', 'dividas', 'metas', 'orcamentos', 'investimentos', 'historicoPatrimonio'] as const
-  const resultado = { ...remoto, ...local } as GestaoFinanceiraState
-  for (const chave of chavesLista) {
-    const listaLocal = local[chave] as Array<{ id?: string }>
-    const listaRemota = remoto[chave] as Array<{ id?: string }>
-    const porId = new Map<string, (typeof listaLocal)[number]>()
-    const chaveItem = (item: { id?: string; data?: string }) => item.id ?? item.data ?? JSON.stringify(item)
-    for (const item of listaRemota) porId.set(chaveItem(item), item)
-    for (const item of listaLocal) porId.set(chaveItem(item), item)
-    ;(resultado[chave] as unknown as Array<unknown>) = [...porId.values()]
-  }
-  resultado.preferenciasNotificacoes = { ...remoto.preferenciasNotificacoes, ...local.preferenciasNotificacoes }
-  resultado.preferenciasPrivacidade = { ...remoto.preferenciasPrivacidade, ...local.preferenciasPrivacidade }
-  resultado.preferenciasSeguranca = { ...remoto.preferenciasSeguranca, ...local.preferenciasSeguranca }
-  return resultado
+    const raw = window.localStorage.getItem(`${STORAGE_KEY}:${encodeURIComponent(identity)}`)
+    if (raw) {
+      const { pendenciasDeSincronizacao, ...salvo } = JSON.parse(raw) as Partial<GestaoFinanceiraState> & {
+        pendenciasDeSincronizacao?: PendenciasFinanceiras
+      }
+      if (salvo.versao === STORAGE_VERSION) {
+        return { estado: { ...inicial, ...salvo }, pendencias: pendenciasDeSincronizacao ?? semPendencias(true) }
+      }
+    }
+  } catch { /* Storage indisponível ou cópia inválida. */ }
+  return { estado: { ...inicial, primeiroAcessoFeito: identity.startsWith('guest:') }, pendencias: semPendencias() }
 }
 
 type Acao =
   | { tipo: 'ADICIONAR_TRANSACAO'; payload: Transacao }
   | { tipo: 'IMPORTAR_TRANSACOES'; payload: Transacao[] }
-  | { tipo: 'MESCLAR_TRANSACOES_EXTERNAS'; payload: Transacao[] }
   | { tipo: 'EDITAR_TRANSACAO'; payload: Transacao }
   | { tipo: 'EXCLUIR_TRANSACAO'; payload: { id: string } }
   | { tipo: 'ADICIONAR_CONTA'; payload: Conta }
@@ -153,16 +132,14 @@ function reducer(estado: GestaoFinanceiraState, acao: Acao): GestaoFinanceiraSta
       return { ...estado, transacoes: [acao.payload, ...estado.transacoes] }
     case 'IMPORTAR_TRANSACOES':
       return { ...estado, transacoes: [...acao.payload, ...estado.transacoes] }
-    case 'MESCLAR_TRANSACOES_EXTERNAS':
-      // Junta transações que vieram de fora (ex: outro dispositivo ou
-      // integração externa adicionando direto no servidor) sem duplicar as
-      // que o próprio aparelho já tem — id é sempre único, então dedup por
-      // id é seguro.
-      return { ...estado, transacoes: [...acao.payload, ...estado.transacoes] }
     case 'EDITAR_TRANSACAO':
-      return { ...estado, transacoes: estado.transacoes.map((t) => (t.id === acao.payload.id ? acao.payload : t)) }
+      return { ...estado, transacoes: estado.transacoes.map((t) => (t.id === acao.payload.id ? { ...t, ...acao.payload } : t)) }
     case 'EXCLUIR_TRANSACAO':
-      return { ...estado, transacoes: estado.transacoes.filter((t) => t.id !== acao.payload.id) }
+      return {
+        ...estado,
+        transacoes: estado.transacoes.filter((t) => t.id !== acao.payload.id),
+        transacoesExcluidas: registrarExclusoes(estado, estado.transacoes.filter((t) => t.id === acao.payload.id)),
+      }
 
     case 'ADICIONAR_CONTA':
       return { ...estado, contas: [...estado.contas, acao.payload] }
@@ -261,6 +238,7 @@ function reducer(estado: GestaoFinanceiraState, acao: Acao): GestaoFinanceiraSta
       // é uma limpeza de dados, não um "resetar o app".
       return {
         ...estadoInicial(),
+        transacoesExcluidas: registrarExclusoes(estado, estado.transacoes),
         primeiroAcessoFeito: true,
         moedaPadrao: estado.moedaPadrao,
         idioma: estado.idioma,
@@ -277,14 +255,10 @@ function reducer(estado: GestaoFinanceiraState, acao: Acao): GestaoFinanceiraSta
         membroAtivoId: estado.membroAtivoId,
         preferenciasSeguranca: estado.preferenciasSeguranca,
       }
-    case 'RESTAURAR_BACKUP':
-      // Mesma lógica de carregarEstado(): funde com estadoInicial() pra
-      // qualquer campo que o backup não tenha (ex.: backup antigo, de
-      // antes de uma preferência nova existir) cair no padrão em vez de
-      // quebrar a tela. versao e primeiroAcessoFeito são forçados aqui
-      // pra não reabrir o onboarding nem herdar uma versão de schema
-      // desatualizada do arquivo importado.
-      return { ...estadoInicial(), ...acao.payload, versao: STORAGE_VERSION, primeiroAcessoFeito: true }
+    case 'RESTAURAR_BACKUP': {
+      const backup = acao.payload
+      return { ...estadoInicial(), ...backup, ...restaurarTransacoes(estado, backup), versao: STORAGE_VERSION, primeiroAcessoFeito: true }
+    }
     case 'MARCAR_NOTIFICACAO_LIDA':
       return estado.notificacoesLidas.includes(acao.payload.id)
         ? estado
@@ -359,124 +333,82 @@ const GestaoFinanceiraContext = createContext<GestaoFinanceiraContextValue | nul
 export function GestaoFinanceiraProvider({ children }: { children: ReactNode }) {
   const auth = useAuth()
   const identity = auth.sessao?.user?.id ? `user:${auth.sessao.user.id}` : auth.guestId ? `guest:${auth.guestId}` : 'anonymous'
-  const [estado, dispatchRaw] = useReducer(reducer, identity, carregarEstado)
+  const [copia, setCopia] = useState(() => carregarCopia(identity))
+  const copiaRef = useRef(copia)
+  const estado = copia.estado
+  const atualizar = useCallback((nova: CopiaFinanceira) => {
+    copiaRef.current = nova
+    setCopia(nova)
+  }, [])
   const guestRef = useRef(auth.ehConvidado)
   guestRef.current = auth.ehConvidado
-  const alteradoLocalmenteRef = useRef(false)
-  const sincronizacaoProntaRef = useRef(false)
   const dispatch = useCallback((acao: Acao) => {
-    if (!guestRef.current) { alteradoLocalmenteRef.current = true; dispatchRaw(acao) }
-  }, [])
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const estadoRef = useRef(estado)
-  estadoRef.current = estado
+    if (guestRef.current) return
+    const atual = copiaRef.current
+    const novo = reducer(atual.estado, acao)
+    if (novo !== atual.estado) atualizar(marcarAlteracoes(atual, novo))
+  }, [atualizar])
 
+  const persistir = useCallback(() => {
+    const atual = copiaRef.current
+    try {
+      window.localStorage.setItem(`${STORAGE_KEY}:${encodeURIComponent(identity)}`, JSON.stringify({
+        ...atual.estado, pendenciasDeSincronizacao: atual.pendencias,
+      }))
+    } catch { /* Modo privado ou quota local esgotada. */ }
+  }, [identity])
   useEffect(() => {
-    if (timeoutRef.current) clearTimeout(timeoutRef.current)
-    timeoutRef.current = setTimeout(() => {
-      try {
-        window.localStorage.setItem(`${STORAGE_KEY}:${encodeURIComponent(identity)}`, JSON.stringify(estado))
-      } catch {
-        // localStorage indisponível (modo privado/quota) — segue sem persistir
-      }
-    }, PERSIST_DEBOUNCE_MS)
+    const timer = setTimeout(persistir, PERSIST_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [copia, persistir])
+  useEffect(() => {
+    window.addEventListener('pagehide', persistir)
     return () => {
-      if (timeoutRef.current) clearTimeout(timeoutRef.current)
+      window.removeEventListener('pagehide', persistir)
+      persistir()
     }
-  }, [estado, identity])
+  }, [persistir])
 
-  // Sincronização com o Supabase — mesmo modelo de useUserProgress.ts
-  // (progresso educacional): localStorage responde na hora (efeito acima),
-  // e a cada 30s o estado completo da GF é mandado pro banco em segundo
-  // plano, numa única chamada. Ao logar, busca o que já estava salvo no
-  // servidor (útil se a pessoa trocar de aparelho) e aplica se o servidor
-  // tiver uma versão mais recente (updated_at).
-  //
-  // Diferente do progresso educacional, aqui NÃO existe edição pelo painel
-  // admin — dado financeiro pessoal é só do próprio usuário (ver RLS em
-  // supabase/007_gestao_financeira_sync.sql), então não há necessidade de
-  // "servidor pode ter valor mais atual que local por edição externa"; a
-  // única fonte de mudança é o próprio usuário no próprio aparelho.
-  const userId = auth.perfil?.status === 'ativo' ? auth.sessao?.user?.id ?? null : null
+  const userId = auth.perfil?.id === auth.sessao?.user.id && auth.perfil?.status === 'ativo' ? auth.perfil.id : null
   useLembretesFinanceiros(estado, userId)
-  const jaBuscouRef = useRef<string | null>(null)
-  const localExistiaRef = useRef(existeEstadoLocal(identity))
-
   useEffect(() => {
-    sincronizacaoProntaRef.current = false
     if (!userId || auth.ehConvidado) return
-
-    if (jaBuscouRef.current !== userId) {
-      jaBuscouRef.current = userId
-      void (async () => {
-        try {
-          const remoto = await buscarGfDoServidor(userId!)
-          if (remoto && !localExistiaRef.current && !alteradoLocalmenteRef.current) {
-            dispatchRaw({ tipo: 'RESTAURAR_BACKUP', payload: remoto })
-            window.localStorage.setItem(`${STORAGE_KEY}:${encodeURIComponent(identity)}`, JSON.stringify(remoto))
-            localExistiaRef.current = true
-          } else if (remoto) {
-            const mesclado = mesclarEstadosFinanceiros(estadoRef.current, remoto)
-            dispatchRaw({ tipo: 'RESTAURAR_BACKUP', payload: mesclado })
-            window.localStorage.setItem(`${STORAGE_KEY}:${encodeURIComponent(identity)}`, JSON.stringify(mesclado))
-          } else if (!remoto && localExistiaRef.current) {
-            await enviarGfParaServidor(estadoRef.current, userId!)
-          }
-          sincronizacaoProntaRef.current = true
-          if (!remoto && alteradoLocalmenteRef.current && !localExistiaRef.current)
-            await enviarGfParaServidor(estadoRef.current, userId!)
-        } catch {
-          // Falha de rede: não fazer upsert até conseguir confirmar o remoto.
-        }
-      })()
-    }
-
-    const intervalo = setInterval(async () => {
-      // Busca o remoto ANTES de enviar — se alguém de fora (ex: outro
-      // dispositivo ou integração externa) adicionou transação direto no
-      // servidor, mescla por id antes de reenviar, senão o push abaixo
-      // apagaria essa transação sem querer (mesma classe de bug já
-      // corrigida pro XP do admin).
-      if (!sincronizacaoProntaRef.current) return
+    let ativo = true
+    let emAndamento = false
+    const sincronizar = async () => {
+      if (emAndamento) return
+      emAndamento = true
       try {
-        const remoto = await buscarGfDoServidor(userId)
-        if (remoto) {
-          const idsLocais = new Set(estadoRef.current.transacoes.map((t) => t.id))
-          const novasDeFora = remoto.transacoes.filter((t) => !idsLocais.has(t.id))
-          if (novasDeFora.length > 0) {
-            dispatch({ tipo: 'MESCLAR_TRANSACOES_EXTERNAS', payload: novasDeFora })
-            // Deixa o dispatch acima aplicar antes de enviar — o próximo
-            // ciclo de 30s já envia com as novas incluídas; não força um
-            // envio imediato aqui pra não brigar com o re-render do estado.
-            return
-          }
-        }
+        await sincronizarCopia({
+          lerRemoto: () => buscarGfDoServidor(userId),
+          gravar: (novo, linha) => enviarGfParaServidor(novo, userId, linha),
+          lerLocal: () => copiaRef.current,
+          aplicar: (novo) => atualizar({ estado: { ...estadoInicial(), ...novo }, pendencias: semPendencias() }),
+          ativo: () => ativo,
+        })
       } catch {
-        // sem internet / erro momentâneo — segue pro envio normal abaixo
+        // Mantém todas as operações locais pendentes. Cada tentativa começa com uma nova leitura.
+      } finally {
+        emAndamento = false
       }
-      enviarGfParaServidor(estadoRef.current, userId).catch(() => {
-        // sem internet momentânea: tenta de novo no próximo ciclo de 30s
-      })
-    }, 30_000)
-
-    return () => clearInterval(intervalo)
-  }, [userId, identity, auth.ehConvidado])
-
-  useEffect(() => {
-    const flush = () => {
-      if (userId && sincronizacaoProntaRef.current) enviarGfParaServidor(estadoRef.current, userId).catch(() => {})
     }
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flush()
+    const aoMudarVisibilidade = () => {
+      if (document.visibilityState === 'hidden') persistir()
+      void sincronizar()
     }
-    document.addEventListener('visibilitychange', onVisibility)
-    window.addEventListener('pagehide', flush)
+    void sincronizar()
+    const intervalo = setInterval(sincronizar, 30_000)
+    window.addEventListener('online', sincronizar)
+    window.addEventListener('pagehide', sincronizar)
+    document.addEventListener('visibilitychange', aoMudarVisibilidade)
     return () => {
-      document.removeEventListener('visibilitychange', onVisibility)
-      window.removeEventListener('pagehide', flush)
-      flush()
+      ativo = false
+      clearInterval(intervalo)
+      window.removeEventListener('online', sincronizar)
+      window.removeEventListener('pagehide', sincronizar)
+      document.removeEventListener('visibilitychange', aoMudarVisibilidade)
     }
-  }, [userId])
+  }, [userId, auth.ehConvidado, atualizar, persistir])
 
   const adicionarTransacao = useCallback((t: Transacao) => dispatch({ tipo: 'ADICIONAR_TRANSACAO', payload: t }), [])
   const importarTransacoes = useCallback((ts: Transacao[]) => dispatch({ tipo: 'IMPORTAR_TRANSACOES', payload: ts }), [])

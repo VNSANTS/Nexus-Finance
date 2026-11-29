@@ -26,6 +26,11 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      - name: Prepare optional Firebase configuration
+        env:
+          FIREBASE_ANDROID_CONFIG_BASE64: ${{ secrets.FIREBASE_ANDROID_CONFIG_BASE64 }}
+        run: node scripts/preparar-firebase-android.mjs
+
       - name: Build web app
         # As mesmas env vars do deploy.yml (ver .github/workflows/deploy.yml)
         # — sem elas o app builda mas não consegue falar com o Supabase.
