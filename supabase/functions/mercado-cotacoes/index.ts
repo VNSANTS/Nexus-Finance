@@ -23,6 +23,8 @@
 // Sem fazer isso, o app continua funcionando normalmente, só limitado aos
 // 4 tickers de teste.
 
+import { verificarAcessoConta } from '../_shared/acessoConta.ts'
+
 // O Capacitor empacotado serve o frontend a partir de https://localhost.
 // Origin não autentica o cliente: JWT e autorização devem continuar obrigatórios.
 const ORIGENS_PERMITIDAS = new Set([
@@ -73,17 +75,15 @@ Deno.serve(async (req) => {
   }
 
   try {
-    // Exige sessão válida (não precisa ser admin) — só pra evitar que a
-    // cota mensal da brapi.dev seja consumida por alguém fora do app.
     const authHeader = req.headers.get('Authorization')
-    if (!authHeader) return respostaErro('Não autenticado.', 401, req)
+    if (!authHeader || !/^Bearer \S+$/i.test(authHeader)) return respostaErro('Não autenticado.', 401, req)
 
     const { createClient } = await import('jsr:@supabase/supabase-js@2')
     const supabase = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_ANON_KEY')!, {
       global: { headers: { Authorization: authHeader } },
     })
-    const { data: { user }, error: erroUsuario } = await supabase.auth.getUser()
-    if (erroUsuario || !user) return respostaErro('Sessão inválida.', 401, req)
+    const acesso = await verificarAcessoConta(supabase)
+    if ('status' in acesso) return respostaErro(acesso.mensagem, acesso.status, req)
 
     // Limite persistente por usuário/minuto para proteger a cota da API externa.
     const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
@@ -92,7 +92,7 @@ Deno.serve(async (req) => {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     })
     const { data: permitido, error: erroLimite } = await rateLimitClient.rpc('consume_edge_function_rate_limit', {
-      p_user_id: user.id,
+      p_user_id: acesso.userId,
       p_function_name: 'mercado-cotacoes',
     })
     if (erroLimite) {

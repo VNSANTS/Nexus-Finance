@@ -45,6 +45,11 @@ jobs:
           npm ci
           node scripts/verificar-beta-android.mjs
 
+      - name: Require Firebase configuration for signed release
+        env:
+          FIREBASE_ANDROID_CONFIG_BASE64: ${{ secrets.FIREBASE_ANDROID_CONFIG_BASE64 }}
+        run: node scripts/preparar-firebase-android.mjs --required
+
       - name: Build web app
         env:
           VITE_SUPABASE_URL: https://ygtroklufolvixwazkne.supabase.co

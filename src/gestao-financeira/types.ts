@@ -59,6 +59,8 @@ export interface Categoria {
 
 export interface Transacao {
   id: string
+  // Um backup restaurado explicitamente pode recuperar um ID já excluído.
+  geracaoRestauracao?: number
   tipo: TipoTransacao
   valor: number
   data: string // YYYY-MM-DD
@@ -275,6 +277,8 @@ export interface GestaoFinanceiraState {
   cartoes: Cartao[]
   categorias: Categoria[]
   transacoes: Transacao[]
+  // Maior geração excluída por ID. Dados legados começam na geração zero.
+  transacoesExcluidas?: Record<string, number>
   dividas: Divida[]
   metas: Meta[]
   orcamentos: OrcamentoCategoria[]

@@ -30,6 +30,11 @@ jobs:
           node-version: '22'
           cache: npm
 
+      - name: Require Firebase configuration for signed APK
+        env:
+          FIREBASE_ANDROID_CONFIG_BASE64: ${{ secrets.FIREBASE_ANDROID_CONFIG_BASE64 }}
+        run: node scripts/preparar-firebase-android.mjs --required
+
       - name: Build bundled app
         env:
           VITE_SUPABASE_URL: https://ygtroklufolvixwazkne.supabase.co
